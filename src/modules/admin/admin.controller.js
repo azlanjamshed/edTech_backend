@@ -1,6 +1,19 @@
 const crypto = require('crypto');
 const { query } = require('../../config/db');
-const { uploadPublicFile, uploadPrivatePdf } = require('../../config/storage');
+const { env } = require('../../config/env');
+const {
+  uploadPublicFile,
+  uploadPrivatePdf,
+  privateObjectExists,
+  deletePrivateObject,
+  getPresignedUploadUrl,
+} = require('../../config/storage');
+const {
+  isValidPdfBuffer,
+  isValidImageBuffer,
+  inspectPdf,
+  generateSamplePreviewPdf,
+} = require('../../utils/pdfProcessor');
 const { ApiError } = require('../../utils/apiError');
 const { sendResponse, asyncHandler } = require('../../utils/apiResponse');
 const { toSlug } = require('../../utils/slug');
@@ -80,6 +93,7 @@ const listCourses = asyncHandler(async (req, res) => {
   const includeArchived = req.query.includeArchived === 'true';
   const whereClause = includeArchived ? '' : 'WHERE p.is_archived = FALSE';
 
+  // Aggregate enrollments and paid orders in separate subqueries to avoid join fan-out
   const result = await query(`
     SELECT
       p.id,
@@ -97,13 +111,21 @@ const listCourses = asyncHandler(async (req, res) => {
       p.is_archived,
       p.created_at,
       p.updated_at,
-      COUNT(DISTINCT e.id)::int AS enrolled_count,
-      COALESCE(SUM(CASE WHEN o.status = 'PAID' THEN o.amount_paise ELSE 0 END), 0)::bigint AS revenue_paise
+      COALESCE(enr.enrolled_count, 0)::int AS enrolled_count,
+      COALESCE(ord.revenue_paise, 0)::bigint AS revenue_paise
     FROM pdf_products p
-    LEFT JOIN enrollments e ON e.pdf_id = p.id
-    LEFT JOIN orders o ON o.pdf_id = p.id AND o.status = 'PAID'
+    LEFT JOIN (
+      SELECT pdf_id, COUNT(*)::int AS enrolled_count
+      FROM enrollments
+      GROUP BY pdf_id
+    ) enr ON enr.pdf_id = p.id
+    LEFT JOIN (
+      SELECT pdf_id, SUM(amount_paise)::bigint AS revenue_paise
+      FROM orders
+      WHERE status = 'PAID'
+      GROUP BY pdf_id
+    ) ord ON ord.pdf_id = p.id
     ${whereClause}
-    GROUP BY p.id
     ORDER BY p.created_at DESC
   `);
 
@@ -118,36 +140,132 @@ const listCourses = asyncHandler(async (req, res) => {
   });
 });
 
+/**
+ * Generates a direct-to-R2/S3 Pre-Signed PUT URL for large admin file uploads.
+ * Only active when STORAGE_MODE=S3 (Cloudflare R2 / AWS S3).
+ */
+const presignUpload = asyncHandler(async (req, res) => {
+  if (env.STORAGE_MODE !== 'S3') {
+    throw new ApiError(
+      400,
+      'Direct pre-signed uploads require STORAGE_MODE=S3 (Cloudflare R2 / AWS S3). Use multipart upload in LOCAL mode.'
+    );
+  }
+
+  const { fileName, contentType, slot, fileSize } = req.body;
+
+  if (slot === 'thumbnail') {
+    if (!contentType.startsWith('image/')) {
+      throw new ApiError(400, 'Thumbnail must be a JPEG, PNG, or WebP image.');
+    }
+    if (fileSize > 5 * 1024 * 1024) {
+      throw new ApiError(400, 'Thumbnail image must be 5 MB or smaller.');
+    }
+  } else {
+    if (contentType !== 'application/pdf') {
+      throw new ApiError(400, 'Course and preview files must be PDF documents.');
+    }
+    if (slot === 'preview' && fileSize > 20 * 1024 * 1024) {
+      throw new ApiError(400, 'Preview PDF must be 20 MB or smaller.');
+    }
+  }
+
+  const presigned = await getPresignedUploadUrl({
+    originalName: fileName,
+    contentType,
+    slot,
+    expiresInSeconds: 300,
+  });
+
+  return sendResponse(res, 200, {
+    data: presigned,
+    message: 'Direct upload URL generated.',
+  });
+});
+
 const createCourse = asyncHandler(async (req, res) => {
   const files = req.files || {};
   const thumbnailFile = files.thumbnail?.[0];
   const pdfFile = files.pdf?.[0];
   const previewFile = files.preview?.[0];
 
-  if (!thumbnailFile) {
+  const {
+    title,
+    category,
+    short_desc,
+    full_desc,
+    price_paise,
+    page_count,
+    is_published,
+    thumbnail_url: preUploadedThumbUrl,
+    preview_url: preUploadedPreviewUrl,
+    storage_key: preUploadedStorageKey,
+  } = req.body;
+
+  if (!thumbnailFile && !preUploadedThumbUrl) {
     throw new ApiError(400, 'Cover thumbnail image is required.');
   }
-  if (!pdfFile) {
+  if (!pdfFile && !preUploadedStorageKey) {
     throw new ApiError(400, 'Full course PDF file is required.');
   }
-  if (thumbnailFile.size > 5 * 1024 * 1024) {
-    throw new ApiError(400, 'Thumbnail image must be 5 MB or smaller.');
-  }
-  if (previewFile && previewFile.size > 20 * 1024 * 1024) {
-    throw new ApiError(400, 'Preview PDF must be 20 MB or smaller.');
+
+  // Validate file magic bytes & sizes for multipart uploads
+  if (thumbnailFile) {
+    if (thumbnailFile.size > 5 * 1024 * 1024) {
+      throw new ApiError(400, 'Thumbnail image must be 5 MB or smaller.');
+    }
+    if (!isValidImageBuffer(thumbnailFile.buffer)) {
+      throw new ApiError(400, 'Thumbnail file is not a valid JPEG, PNG, or WebP image.');
+    }
   }
 
-  const { title, category, short_desc, full_desc, price_paise, page_count, is_published } = req.body;
+  if (previewFile) {
+    if (previewFile.size > 20 * 1024 * 1024) {
+      throw new ApiError(400, 'Preview PDF must be 20 MB or smaller.');
+    }
+    if (!isValidPdfBuffer(previewFile.buffer)) {
+      throw new ApiError(400, 'Sample preview file is not a valid PDF document.');
+    }
+  }
+
+  if (pdfFile && !isValidPdfBuffer(pdfFile.buffer)) {
+    throw new ApiError(400, 'Course file is not a valid PDF document (%PDF header missing).');
+  }
+
+  if (!pdfFile && preUploadedStorageKey) {
+    const exists = await privateObjectExists(preUploadedStorageKey);
+    if (!exists) {
+      throw new ApiError(400, 'Uploaded private PDF could not be verified in object storage.');
+    }
+  }
+
   const slug = await getUniqueSlug(title);
 
-  const thumbUpload = await uploadPublicFile({
-    buffer: thumbnailFile.buffer,
-    originalName: thumbnailFile.originalname,
-    contentType: thumbnailFile.mimetype,
-    folder: 'thumbnails',
-  });
+  // 1. Cover Thumbnail (public)
+  let thumbnailUrl = preUploadedThumbUrl;
+  if (thumbnailFile) {
+    const thumbUpload = await uploadPublicFile({
+      buffer: thumbnailFile.buffer,
+      originalName: thumbnailFile.originalname,
+      contentType: thumbnailFile.mimetype,
+      folder: 'thumbnails',
+    });
+    thumbnailUrl = thumbUpload.url;
+  }
 
-  let previewUrl = null;
+  // 2. Inspect master PDF for exact page count if not provided
+  let resolvedPageCount = page_count || null;
+  if (pdfFile && !resolvedPageCount) {
+    try {
+      const info = await inspectPdf(pdfFile.buffer);
+      if (info.pageCount > 0) resolvedPageCount = info.pageCount;
+    } catch (err) {
+      console.warn(`[PDF Inspect] Could not count pages for "${title}": ${err.message}`);
+    }
+  }
+
+  // 3. Preview PDF (manual upload OR auto-generated 3-page watermarked sample from master PDF)
+  let previewUrl = preUploadedPreviewUrl || null;
   if (previewFile) {
     const previewUpload = await uploadPublicFile({
       buffer: previewFile.buffer,
@@ -156,13 +274,34 @@ const createCourse = asyncHandler(async (req, res) => {
       folder: 'previews',
     });
     previewUrl = previewUpload.url;
+  } else if (!previewUrl && pdfFile) {
+    try {
+      const sampleBuffer = await generateSamplePreviewPdf(pdfFile.buffer, {
+        maxPages: 3,
+        title,
+      });
+      const previewUpload = await uploadPublicFile({
+        buffer: sampleBuffer,
+        originalName: `${slug}-sample-preview.pdf`,
+        contentType: 'application/pdf',
+        folder: 'previews',
+      });
+      previewUrl = previewUpload.url;
+    } catch (err) {
+      console.warn(`[PDF Preview] Auto-preview skipped for "${title}": ${err.message}`);
+    }
   }
 
-  const privatePdfUpload = await uploadPrivatePdf({
-    buffer: pdfFile.buffer,
-    originalName: pdfFile.originalname,
-    contentType: pdfFile.mimetype,
-  });
+  // 4. Master Full PDF (strictly private storage)
+  let storageKey = preUploadedStorageKey;
+  if (pdfFile) {
+    const privatePdfUpload = await uploadPrivatePdf({
+      buffer: pdfFile.buffer,
+      originalName: pdfFile.originalname,
+      contentType: pdfFile.mimetype,
+    });
+    storageKey = privatePdfUpload.key;
+  }
 
   const result = await query(
     `INSERT INTO pdf_products (
@@ -178,10 +317,10 @@ const createCourse = asyncHandler(async (req, res) => {
       short_desc,
       full_desc,
       price_paise,
-      page_count || null,
-      thumbUpload.url,
+      resolvedPageCount,
+      thumbnailUrl,
       previewUrl,
-      privatePdfUpload.key,
+      storageKey,
       is_published,
       req.user.id,
     ]
@@ -205,14 +344,21 @@ const updateCourse = asyncHandler(async (req, res) => {
   const thumbnailFile = files.thumbnail?.[0];
   const pdfFile = files.pdf?.[0];
   const previewFile = files.preview?.[0];
+  const updates = req.body;
 
-  let thumbnailUrl = existing.thumbnail_url;
-  let previewUrl = existing.preview_url;
-  let storageKey = existing.storage_key;
+  let thumbnailUrl = updates.thumbnail_url || existing.thumbnail_url;
+  let previewUrl = updates.preview_url || existing.preview_url;
+  let storageKey = updates.storage_key || existing.storage_key;
+  let resolvedPageCount =
+    updates.page_count !== undefined ? updates.page_count : existing.page_count;
+  let oldPrivateKeyToDelete = null;
 
   if (thumbnailFile) {
     if (thumbnailFile.size > 5 * 1024 * 1024) {
       throw new ApiError(400, 'Thumbnail image must be 5 MB or smaller.');
+    }
+    if (!isValidImageBuffer(thumbnailFile.buffer)) {
+      throw new ApiError(400, 'Thumbnail file is not a valid JPEG, PNG, or WebP image.');
     }
     const uploaded = await uploadPublicFile({
       buffer: thumbnailFile.buffer,
@@ -227,6 +373,9 @@ const updateCourse = asyncHandler(async (req, res) => {
     if (previewFile.size > 20 * 1024 * 1024) {
       throw new ApiError(400, 'Preview PDF must be 20 MB or smaller.');
     }
+    if (!isValidPdfBuffer(previewFile.buffer)) {
+      throw new ApiError(400, 'Sample preview file is not a valid PDF document.');
+    }
     const uploaded = await uploadPublicFile({
       buffer: previewFile.buffer,
       originalName: previewFile.originalname,
@@ -237,15 +386,34 @@ const updateCourse = asyncHandler(async (req, res) => {
   }
 
   if (pdfFile) {
+    if (!isValidPdfBuffer(pdfFile.buffer)) {
+      throw new ApiError(400, 'Replacement file is not a valid PDF document (%PDF header missing).');
+    }
+
+    if (updates.page_count === undefined) {
+      try {
+        const info = await inspectPdf(pdfFile.buffer);
+        if (info.pageCount > 0) resolvedPageCount = info.pageCount;
+      } catch (err) {
+        console.warn(`[PDF Inspect] Could not count replacement pages: ${err.message}`);
+      }
+    }
+
     const uploaded = await uploadPrivatePdf({
       buffer: pdfFile.buffer,
       originalName: pdfFile.originalname,
       contentType: pdfFile.mimetype,
     });
+    oldPrivateKeyToDelete = existing.storage_key;
     storageKey = uploaded.key;
+  } else if (updates.storage_key && updates.storage_key !== existing.storage_key) {
+    const exists = await privateObjectExists(updates.storage_key);
+    if (!exists) {
+      throw new ApiError(400, 'Replacement private PDF could not be verified in object storage.');
+    }
+    oldPrivateKeyToDelete = existing.storage_key;
   }
 
-  const updates = req.body;
   const result = await query(
     `UPDATE pdf_products
      SET
@@ -269,7 +437,7 @@ const updateCourse = asyncHandler(async (req, res) => {
       updates.short_desc ?? existing.short_desc,
       updates.full_desc ?? existing.full_desc,
       updates.price_paise ?? existing.price_paise,
-      updates.page_count !== undefined ? updates.page_count : existing.page_count,
+      resolvedPageCount,
       thumbnailUrl,
       previewUrl,
       storageKey,
@@ -278,6 +446,13 @@ const updateCourse = asyncHandler(async (req, res) => {
       id,
     ]
   );
+
+  // Best-effort cleanup of replaced master PDF so storage doesn't accumulate orphaned files
+  if (oldPrivateKeyToDelete && oldPrivateKeyToDelete !== storageKey) {
+    deletePrivateObject(oldPrivateKeyToDelete).catch((err) => {
+      console.warn(`[Storage Cleanup] Failed to remove old PDF ${oldPrivateKeyToDelete}: ${err.message}`);
+    });
+  }
 
   return sendResponse(res, 200, {
     data: { course: result.rows[0] },
@@ -305,4 +480,11 @@ const archiveCourse = asyncHandler(async (req, res) => {
   });
 });
 
-module.exports = { getStats, listCourses, createCourse, updateCourse, archiveCourse };
+module.exports = {
+  getStats,
+  listCourses,
+  presignUpload,
+  createCourse,
+  updateCourse,
+  archiveCourse,
+};

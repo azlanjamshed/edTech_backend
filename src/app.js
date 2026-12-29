@@ -17,6 +17,7 @@ const {
   downloadRouter,
 } = require("./modules/download/download.route");
 const adminRoutes = require("./modules/admin/admin.route");
+const referralRoutes = require("./modules/referral/referral.route");
 
 const app = express();
 
@@ -87,6 +88,7 @@ app.use("/api/v1/pdfs", pdfRoutes);
 app.use("/api/v1/orders", orderRoutes);
 app.use("/api/v1/my-courses", myCoursesRouter);
 app.use("/api/v1/downloads", downloadRouter);
+app.use("/api/v1/referrals", referralRoutes);
 app.use("/api/v1/admin", adminRoutes);
 
 app.use(notFoundHandler);

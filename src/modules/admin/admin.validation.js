@@ -21,6 +21,10 @@ const createCourseSchema = z.object({
       z.number().int().positive().max(10000).optional()
     ),
     is_published: booleanLike.optional().default(true),
+    // Optional direct-to-R2 pre-uploaded asset keys/URLs
+    thumbnail_url: z.string().url().optional(),
+    preview_url: z.string().url().optional(),
+    storage_key: z.string().trim().min(5).max(500).optional(),
   }),
 });
 
@@ -40,6 +44,9 @@ const updateCourseSchema = z.object({
     ),
     is_published: booleanLike.optional(),
     is_archived: booleanLike.optional(),
+    thumbnail_url: z.string().url().optional(),
+    preview_url: z.string().url().optional(),
+    storage_key: z.string().trim().min(5).max(500).optional(),
   }),
 });
 
@@ -49,4 +56,18 @@ const courseIdParamSchema = z.object({
   }),
 });
 
-module.exports = { createCourseSchema, updateCourseSchema, courseIdParamSchema };
+const presignUploadSchema = z.object({
+  body: z.object({
+    fileName: z.string().trim().min(1).max(200),
+    contentType: z.enum(['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp']),
+    slot: z.enum(['thumbnail', 'preview', 'pdf']),
+    fileSize: z.coerce.number().int().positive().max(100 * 1024 * 1024),
+  }),
+});
+
+module.exports = {
+  createCourseSchema,
+  updateCourseSchema,
+  courseIdParamSchema,
+  presignUploadSchema,
+};

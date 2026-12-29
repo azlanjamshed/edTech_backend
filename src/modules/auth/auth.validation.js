@@ -8,6 +8,7 @@ const registerSchema = z.object({
       .string()
       .min(6, 'Password must be at least 6 characters')
       .max(128),
+    referralCode: z.string().trim().max(24).optional(),
   }),
 });
 
@@ -18,4 +19,11 @@ const loginSchema = z.object({
   }),
 });
 
-module.exports = { registerSchema, loginSchema };
+const googleAuthSchema = z.object({
+  body: z.object({
+    credential: z.string().min(20, 'Valid Google ID token is required'),
+    referralCode: z.string().trim().max(24).optional(),
+  }),
+});
+
+module.exports = { registerSchema, loginSchema, googleAuthSchema };

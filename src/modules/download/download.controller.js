@@ -5,7 +5,12 @@ const {
   getSignedPdfUrl,
   verifyLocalSignature,
   getLocalPrivateFilePath,
+  privateObjectExists,
+  readPrivateObjectBuffer,
+  uploadPrivateObject,
+  getWatermarkedCacheKey,
 } = require('../../config/storage');
+const { watermarkPdfForBuyer } = require('../../utils/pdfProcessor');
 const { ApiError } = require('../../utils/apiError');
 const { sendResponse, asyncHandler } = require('../../utils/apiResponse');
 
@@ -39,16 +44,21 @@ const getMyCourses = asyncHandler(async (req, res) => {
   });
 });
 
-const getSignedDownload = asyncHandler(async (req, res) => {
-  const { pdfId } = req.params;
+/**
+ * Shared helper: verifies enrollment, enforces daily view cap, prepares/caches the
+ * per-buyer watermarked PDF in private storage, and logs the access audit entry.
+ */
+const resolveWatermarkedAccess = async (req, pdfId) => {
   const userId = req.user.id;
 
   const enrollmentRes = await query(
     `SELECT
       e.id,
+      e.order_id,
       p.id AS pdf_id,
       p.title,
       p.slug,
+      p.page_count,
       p.storage_key
      FROM enrollments e
      JOIN pdf_products p ON p.id = e.pdf_id
@@ -57,18 +67,64 @@ const getSignedDownload = asyncHandler(async (req, res) => {
   );
 
   if (enrollmentRes.rows.length === 0) {
-    throw new ApiError(403, 'Access denied. Please purchase this course to view or download the PDF.');
+    throw new ApiError(403, 'Access denied. Please purchase this course to read the PDF.');
+  }
+
+  // Enforce per-course daily access cap for students
+  if (req.user.role !== 'ADMIN') {
+    const dailyRes = await query(
+      `SELECT COUNT(*)::int AS count
+       FROM download_logs
+       WHERE user_id = $1
+         AND pdf_id = $2
+         AND downloaded_at >= NOW() - INTERVAL '24 hours'`,
+      [userId, pdfId]
+    );
+    if ((dailyRes.rows[0]?.count || 0) >= env.MAX_DAILY_DOWNLOADS_PER_COURSE) {
+      throw new ApiError(
+        429,
+        `Daily reading session limit (${env.MAX_DAILY_DOWNLOADS_PER_COURSE}/day) reached for this PDF. Please try again tomorrow.`
+      );
+    }
   }
 
   const course = enrollmentRes.rows[0];
-  const fileName = `${course.slug || 'notes'}.pdf`;
+  let deliveryKey = course.storage_key;
+  let watermarked = false;
+  let pdfBuffer = null;
 
-  const signed = await getSignedPdfUrl({
-    key: course.storage_key,
-    userId,
-    downloadFileName: fileName,
-    expiresInSeconds: 300, // 5 minutes
-  });
+  try {
+    const cacheKey = getWatermarkedCacheKey({
+      userId,
+      pdfId: course.pdf_id,
+      storageKey: course.storage_key,
+      orderId: course.order_id,
+    });
+
+    const hasCached = await privateObjectExists(cacheKey);
+    if (hasCached) {
+      deliveryKey = cacheKey;
+      watermarked = true;
+    } else {
+      const masterBuffer = await readPrivateObjectBuffer(course.storage_key);
+      const stampedBuffer = await watermarkPdfForBuyer(masterBuffer, {
+        userName: req.user.name,
+        userEmail: req.user.email,
+        orderId: course.order_id || course.id,
+        courseTitle: course.title,
+      });
+      await uploadPrivateObject({
+        key: cacheKey,
+        buffer: stampedBuffer,
+        contentType: 'application/pdf',
+      });
+      deliveryKey = cacheKey;
+      watermarked = true;
+      pdfBuffer = stampedBuffer;
+    }
+  } catch (err) {
+    console.warn(`[PDF Watermark] Fallback to master PDF for ${course.pdf_id}: ${err.message}`);
+  }
 
   const ipAddress = (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '')
     .toString()
@@ -83,22 +139,66 @@ const getSignedDownload = asyncHandler(async (req, res) => {
     [userId, pdfId, ipAddress || null, userAgent || null]
   );
 
+  return { course, deliveryKey, watermarked, pdfBuffer };
+};
+
+/**
+ * Streams the per-buyer watermarked PDF bytes directly to our custom view-only in-app reader.
+ * Always inline, never attachment, never cached.
+ */
+const streamEnrolledPdf = asyncHandler(async (req, res) => {
+  const { pdfId } = req.params;
+  const { course, deliveryKey, watermarked, pdfBuffer } = await resolveWatermarkedAccess(
+    req,
+    pdfId
+  );
+
+  const buffer = pdfBuffer || (await readPrivateObjectBuffer(deliveryKey));
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-PDF-Title', encodeURIComponent(course.title));
+  res.setHeader('X-PDF-Watermarked', watermarked ? 'true' : 'false');
+  res.setHeader('Access-Control-Expose-Headers', 'X-PDF-Title, X-PDF-Watermarked');
+
+  return res.status(200).send(buffer);
+});
+
+const getSignedDownload = asyncHandler(async (req, res) => {
+  const { pdfId } = req.params;
+  const { course, deliveryKey, watermarked } = await resolveWatermarkedAccess(req, pdfId);
+  const fileName = `${course.slug || 'notes'}.pdf`;
+
+  // View-only: always inline, never attachment
+  const signed = await getSignedPdfUrl({
+    key: deliveryKey,
+    userId: req.user.id,
+    downloadFileName: fileName,
+    disposition: 'inline',
+    expiresInSeconds: env.SIGNED_URL_TTL_SECONDS,
+  });
+
   return sendResponse(res, 200, {
     data: {
       pdfId: course.pdf_id,
       title: course.title,
-      fileName,
+      pageCount: course.page_count,
       url: signed.url,
+      mode: 'inline',
+      watermarked,
       expiresAt: signed.expiresAt,
       expiresInSeconds: signed.expiresInSeconds,
     },
-    message: 'Secure 5-minute PDF access link generated.',
+    message: 'Secure view-only PDF session created.',
   });
 });
 
 /**
  * Local storage signed file delivery handler (active ONLY when STORAGE_MODE=LOCAL).
- * Validates HMAC-SHA256 signature & expiration before streaming private PDF.
+ * Strictly inline view-only.
  */
 const serveLocalSignedFile = asyncHandler(async (req, res) => {
   if (env.STORAGE_MODE !== 'LOCAL') {
@@ -112,11 +212,12 @@ const serveLocalSignedFile = asyncHandler(async (req, res) => {
     userId: String(uid || ''),
     expiresAt: String(exp || ''),
     fileName: String(name || ''),
+    disposition: 'inline',
     signature: String(sig || ''),
   });
 
   if (!isValid) {
-    throw new ApiError(403, 'Invalid or expired download link. Please request a fresh link from My Courses.');
+    throw new ApiError(403, 'Invalid or expired reading session. Please reopen from My Courses.');
   }
 
   let filePath;
@@ -130,11 +231,8 @@ const serveLocalSignedFile = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'PDF file not found in private storage.');
   }
 
-  const safeName = String(name || 'notes.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const disposition = req.query.dl === '1' ? 'attachment' : 'inline';
-
   res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `${disposition}; filename="${safeName}"`);
+  res.setHeader('Content-Disposition', 'inline');
   res.setHeader('Cache-Control', 'no-store, private, max-age=0');
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
@@ -147,4 +245,9 @@ const serveLocalSignedFile = asyncHandler(async (req, res) => {
   stream.pipe(res);
 });
 
-module.exports = { getMyCourses, getSignedDownload, serveLocalSignedFile };
+module.exports = {
+  getMyCourses,
+  getSignedDownload,
+  streamEnrolledPdf,
+  serveLocalSignedFile,
+};

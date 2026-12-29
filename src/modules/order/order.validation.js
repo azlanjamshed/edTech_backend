@@ -5,6 +5,8 @@ const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 const createOrderSchema = z.object({
   body: z.object({
     pdfId: z.string().regex(uuidRegex, 'Invalid course ID'),
+    useCredits: z.boolean().optional().default(false),
+    referralCode: z.string().trim().max(24).optional(),
   }),
 });
 

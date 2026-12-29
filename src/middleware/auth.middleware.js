@@ -29,7 +29,7 @@ const authenticate = async (req, _res, next) => {
     }
 
     const result = await query(
-      'SELECT id, name, email, role, created_at FROM users WHERE id = $1',
+      'SELECT id, name, email, role, avatar_url, auth_provider, referral_code, referred_by, referral_credits_paise, created_at FROM users WHERE id = $1',
       [decoded.sub]
     );
 
@@ -53,7 +53,7 @@ const optionalAuthenticate = async (req, _res, next) => {
     }
     const decoded = jwt.verify(token, env.JWT_SECRET);
     const result = await query(
-      'SELECT id, name, email, role, created_at FROM users WHERE id = $1',
+      'SELECT id, name, email, role, avatar_url, auth_provider, referral_code, referred_by, referral_credits_paise, created_at FROM users WHERE id = $1',
       [decoded.sub]
     );
     req.user = result.rows[0] || null;
