@@ -14,9 +14,20 @@ const fileFilter = (_req, file, cb) => {
     return cb(null, true);
   }
 
-  if (file.fieldname === 'pdf' || file.fieldname === 'preview') {
+  if (file.fieldname === 'pdf' || file.fieldname === 'preview' || file.fieldname === 'solution_pdf') {
     if (!ALLOWED_PDF_TYPES.has(file.mimetype)) {
-      return cb(new ApiError(400, `${file.fieldname === 'preview' ? 'Preview' : 'Course'} file must be a valid PDF.`));
+      return cb(
+        new ApiError(
+          400,
+          `${
+            file.fieldname === 'preview'
+              ? 'Preview'
+              : file.fieldname === 'solution_pdf'
+              ? 'Solutions'
+              : 'Course'
+          } file must be a valid PDF.`
+        )
+      );
     }
     return cb(null, true);
   }
@@ -29,12 +40,13 @@ const uploadCourseFiles = multer({
   fileFilter,
   limits: {
     fileSize: 100 * 1024 * 1024, // 100MB max per file (individual checks in controller)
-    files: 3,
+    files: 4,
   },
 }).fields([
   { name: 'thumbnail', maxCount: 1 },
   { name: 'preview', maxCount: 1 },
   { name: 'pdf', maxCount: 1 },
+  { name: 'solution_pdf', maxCount: 1 },
 ]);
 
 module.exports = { uploadCourseFiles };

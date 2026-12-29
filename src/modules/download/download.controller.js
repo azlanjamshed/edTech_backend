@@ -25,6 +25,8 @@ const getMyCourses = asyncHandler(async (req, res) => {
       p.category,
       p.short_desc,
       p.page_count,
+      p.solution_page_count,
+      (p.solution_storage_key IS NOT NULL) AS has_solutions,
       p.thumbnail_url,
       p.price_paise,
       o.gateway_payment_id,
@@ -47,9 +49,11 @@ const getMyCourses = asyncHandler(async (req, res) => {
 /**
  * Shared helper: verifies enrollment, enforces daily view cap, prepares/caches the
  * per-buyer watermarked PDF in private storage, and logs the access audit entry.
+ * Supports docType = 'questions' (default) or 'solutions' (bundled answer PDF).
  */
-const resolveWatermarkedAccess = async (req, pdfId) => {
+const resolveWatermarkedAccess = async (req, pdfId, docType = 'questions') => {
   const userId = req.user.id;
+  const isSolutions = docType === 'solutions';
 
   const enrollmentRes = await query(
     `SELECT
@@ -59,7 +63,9 @@ const resolveWatermarkedAccess = async (req, pdfId) => {
       p.title,
       p.slug,
       p.page_count,
-      p.storage_key
+      p.solution_page_count,
+      p.storage_key,
+      p.solution_storage_key
      FROM enrollments e
      JOIN pdf_products p ON p.id = e.pdf_id
      WHERE e.user_id = $1 AND e.pdf_id = $2`,
@@ -69,6 +75,15 @@ const resolveWatermarkedAccess = async (req, pdfId) => {
   if (enrollmentRes.rows.length === 0) {
     throw new ApiError(403, 'Access denied. Please purchase this course to read the PDF.');
   }
+
+  const course = enrollmentRes.rows[0];
+  const targetStorageKey = isSolutions ? course.solution_storage_key : course.storage_key;
+  if (!targetStorageKey) {
+    throw new ApiError(404, 'No solution PDF is bundled with this pack.');
+  }
+
+  const resolvedTitle = isSolutions ? `${course.title} — Solutions` : course.title;
+  const resolvedPageCount = isSolutions ? course.solution_page_count : course.page_count;
 
   // Enforce per-course daily access cap for students
   if (req.user.role !== 'ADMIN') {
@@ -88,8 +103,7 @@ const resolveWatermarkedAccess = async (req, pdfId) => {
     }
   }
 
-  const course = enrollmentRes.rows[0];
-  let deliveryKey = course.storage_key;
+  let deliveryKey = targetStorageKey;
   let watermarked = false;
   let pdfBuffer = null;
 
@@ -97,7 +111,7 @@ const resolveWatermarkedAccess = async (req, pdfId) => {
     const cacheKey = getWatermarkedCacheKey({
       userId,
       pdfId: course.pdf_id,
-      storageKey: course.storage_key,
+      storageKey: targetStorageKey,
       orderId: course.order_id,
     });
 
@@ -106,12 +120,12 @@ const resolveWatermarkedAccess = async (req, pdfId) => {
       deliveryKey = cacheKey;
       watermarked = true;
     } else {
-      const masterBuffer = await readPrivateObjectBuffer(course.storage_key);
+      const masterBuffer = await readPrivateObjectBuffer(targetStorageKey);
       const stampedBuffer = await watermarkPdfForBuyer(masterBuffer, {
         userName: req.user.name,
         userEmail: req.user.email,
         orderId: course.order_id || course.id,
-        courseTitle: course.title,
+        courseTitle: resolvedTitle,
       });
       await uploadPrivateObject({
         key: cacheKey,
@@ -139,7 +153,15 @@ const resolveWatermarkedAccess = async (req, pdfId) => {
     [userId, pdfId, ipAddress || null, userAgent || null]
   );
 
-  return { course, deliveryKey, watermarked, pdfBuffer };
+  return {
+    course,
+    resolvedTitle,
+    resolvedPageCount,
+    docType: isSolutions ? 'solutions' : 'questions',
+    deliveryKey,
+    watermarked,
+    pdfBuffer,
+  };
 };
 
 /**
@@ -148,9 +170,11 @@ const resolveWatermarkedAccess = async (req, pdfId) => {
  */
 const streamEnrolledPdf = asyncHandler(async (req, res) => {
   const { pdfId } = req.params;
-  const { course, deliveryKey, watermarked, pdfBuffer } = await resolveWatermarkedAccess(
+  const docType = req.query.doc === 'solutions' ? 'solutions' : 'questions';
+  const { resolvedTitle, deliveryKey, watermarked, pdfBuffer } = await resolveWatermarkedAccess(
     req,
-    pdfId
+    pdfId,
+    docType
   );
 
   const buffer = pdfBuffer || (await readPrivateObjectBuffer(deliveryKey));
@@ -160,7 +184,7 @@ const streamEnrolledPdf = asyncHandler(async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private, max-age=0');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-PDF-Title', encodeURIComponent(course.title));
+  res.setHeader('X-PDF-Title', encodeURIComponent(resolvedTitle));
   res.setHeader('X-PDF-Watermarked', watermarked ? 'true' : 'false');
   res.setHeader('Access-Control-Expose-Headers', 'X-PDF-Title, X-PDF-Watermarked');
 
@@ -169,8 +193,11 @@ const streamEnrolledPdf = asyncHandler(async (req, res) => {
 
 const getSignedDownload = asyncHandler(async (req, res) => {
   const { pdfId } = req.params;
-  const { course, deliveryKey, watermarked } = await resolveWatermarkedAccess(req, pdfId);
-  const fileName = `${course.slug || 'notes'}.pdf`;
+  const docType = req.query.doc === 'solutions' ? 'solutions' : 'questions';
+  const { course, resolvedTitle, resolvedPageCount, deliveryKey, watermarked } =
+    await resolveWatermarkedAccess(req, pdfId, docType);
+  const suffix = docType === 'solutions' ? '-solutions' : '';
+  const fileName = `${course.slug || 'notes'}${suffix}.pdf`;
 
   // View-only: always inline, never attachment
   const signed = await getSignedPdfUrl({
@@ -184,8 +211,9 @@ const getSignedDownload = asyncHandler(async (req, res) => {
   return sendResponse(res, 200, {
     data: {
       pdfId: course.pdf_id,
-      title: course.title,
-      pageCount: course.page_count,
+      doc: docType,
+      title: resolvedTitle,
+      pageCount: resolvedPageCount,
       url: signed.url,
       mode: 'inline',
       watermarked,

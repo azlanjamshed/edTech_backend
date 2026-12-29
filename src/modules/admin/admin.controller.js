@@ -104,9 +104,12 @@ const listCourses = asyncHandler(async (req, res) => {
       p.full_desc,
       p.price_paise,
       p.page_count,
+      p.solution_page_count,
+      (p.solution_storage_key IS NOT NULL) AS has_solutions,
       p.thumbnail_url,
       p.preview_url,
       p.storage_key,
+      p.solution_storage_key,
       p.is_published,
       p.is_archived,
       p.created_at,
@@ -188,6 +191,7 @@ const createCourse = asyncHandler(async (req, res) => {
   const thumbnailFile = files.thumbnail?.[0];
   const pdfFile = files.pdf?.[0];
   const previewFile = files.preview?.[0];
+  const solutionPdfFile = files.solution_pdf?.[0];
 
   const {
     title,
@@ -196,10 +200,12 @@ const createCourse = asyncHandler(async (req, res) => {
     full_desc,
     price_paise,
     page_count,
+    solution_page_count,
     is_published,
     thumbnail_url: preUploadedThumbUrl,
     preview_url: preUploadedPreviewUrl,
     storage_key: preUploadedStorageKey,
+    solution_storage_key: preUploadedSolutionKey,
   } = req.body;
 
   if (!thumbnailFile && !preUploadedThumbUrl) {
@@ -232,10 +238,21 @@ const createCourse = asyncHandler(async (req, res) => {
     throw new ApiError(400, 'Course file is not a valid PDF document (%PDF header missing).');
   }
 
+  if (solutionPdfFile && !isValidPdfBuffer(solutionPdfFile.buffer)) {
+    throw new ApiError(400, 'Solutions file is not a valid PDF document (%PDF header missing).');
+  }
+
   if (!pdfFile && preUploadedStorageKey) {
     const exists = await privateObjectExists(preUploadedStorageKey);
     if (!exists) {
       throw new ApiError(400, 'Uploaded private PDF could not be verified in object storage.');
+    }
+  }
+
+  if (!solutionPdfFile && preUploadedSolutionKey) {
+    const exists = await privateObjectExists(preUploadedSolutionKey);
+    if (!exists) {
+      throw new ApiError(400, 'Uploaded solutions PDF could not be verified in object storage.');
     }
   }
 
@@ -303,12 +320,32 @@ const createCourse = asyncHandler(async (req, res) => {
     storageKey = privatePdfUpload.key;
   }
 
+  // 5. Optional Bundled Solutions PDF (strictly private storage)
+  let solutionStorageKey = preUploadedSolutionKey || null;
+  let resolvedSolutionPageCount = solution_page_count || null;
+  if (solutionPdfFile) {
+    if (!resolvedSolutionPageCount) {
+      try {
+        const solInfo = await inspectPdf(solutionPdfFile.buffer);
+        if (solInfo.pageCount > 0) resolvedSolutionPageCount = solInfo.pageCount;
+      } catch (err) {
+        console.warn(`[PDF Inspect] Could not count solution pages for "${title}": ${err.message}`);
+      }
+    }
+    const solUpload = await uploadPrivatePdf({
+      buffer: solutionPdfFile.buffer,
+      originalName: solutionPdfFile.originalname,
+      contentType: solutionPdfFile.mimetype,
+    });
+    solutionStorageKey = solUpload.key;
+  }
+
   const result = await query(
     `INSERT INTO pdf_products (
       title, slug, category, short_desc, full_desc,
       price_paise, page_count, thumbnail_url, preview_url,
-      storage_key, is_published, created_by
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+      storage_key, solution_storage_key, solution_page_count, is_published, created_by
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
     RETURNING *`,
     [
       title,
@@ -321,6 +358,8 @@ const createCourse = asyncHandler(async (req, res) => {
       thumbnailUrl,
       previewUrl,
       storageKey,
+      solutionStorageKey,
+      resolvedSolutionPageCount,
       is_published,
       req.user.id,
     ]
@@ -344,14 +383,24 @@ const updateCourse = asyncHandler(async (req, res) => {
   const thumbnailFile = files.thumbnail?.[0];
   const pdfFile = files.pdf?.[0];
   const previewFile = files.preview?.[0];
+  const solutionPdfFile = files.solution_pdf?.[0];
   const updates = req.body;
 
   let thumbnailUrl = updates.thumbnail_url || existing.thumbnail_url;
   let previewUrl = updates.preview_url || existing.preview_url;
   let storageKey = updates.storage_key || existing.storage_key;
+  let solutionStorageKey =
+    updates.solution_storage_key !== undefined
+      ? updates.solution_storage_key
+      : existing.solution_storage_key;
   let resolvedPageCount =
     updates.page_count !== undefined ? updates.page_count : existing.page_count;
+  let resolvedSolutionPageCount =
+    updates.solution_page_count !== undefined
+      ? updates.solution_page_count
+      : existing.solution_page_count;
   let oldPrivateKeyToDelete = null;
+  let oldSolutionKeyToDelete = null;
 
   if (thumbnailFile) {
     if (thumbnailFile.size > 5 * 1024 * 1024) {
@@ -414,6 +463,36 @@ const updateCourse = asyncHandler(async (req, res) => {
     oldPrivateKeyToDelete = existing.storage_key;
   }
 
+  if (solutionPdfFile) {
+    if (!isValidPdfBuffer(solutionPdfFile.buffer)) {
+      throw new ApiError(400, 'Solutions file is not a valid PDF document (%PDF header missing).');
+    }
+    if (updates.solution_page_count === undefined) {
+      try {
+        const info = await inspectPdf(solutionPdfFile.buffer);
+        if (info.pageCount > 0) resolvedSolutionPageCount = info.pageCount;
+      } catch (err) {
+        console.warn(`[PDF Inspect] Could not count replacement solution pages: ${err.message}`);
+      }
+    }
+    const uploaded = await uploadPrivatePdf({
+      buffer: solutionPdfFile.buffer,
+      originalName: solutionPdfFile.originalname,
+      contentType: solutionPdfFile.mimetype,
+    });
+    oldSolutionKeyToDelete = existing.solution_storage_key;
+    solutionStorageKey = uploaded.key;
+  } else if (
+    updates.solution_storage_key &&
+    updates.solution_storage_key !== existing.solution_storage_key
+  ) {
+    const exists = await privateObjectExists(updates.solution_storage_key);
+    if (!exists) {
+      throw new ApiError(400, 'Replacement solutions PDF could not be verified in object storage.');
+    }
+    oldSolutionKeyToDelete = existing.solution_storage_key;
+  }
+
   const result = await query(
     `UPDATE pdf_products
      SET
@@ -426,10 +505,12 @@ const updateCourse = asyncHandler(async (req, res) => {
        thumbnail_url = $7,
        preview_url = $8,
        storage_key = $9,
-       is_published = $10,
-       is_archived = $11,
+       solution_storage_key = $10,
+       solution_page_count = $11,
+       is_published = $12,
+       is_archived = $13,
        updated_at = NOW()
-     WHERE id = $12
+     WHERE id = $14
      RETURNING *`,
     [
       updates.title ?? existing.title,
@@ -441,16 +522,25 @@ const updateCourse = asyncHandler(async (req, res) => {
       thumbnailUrl,
       previewUrl,
       storageKey,
+      solutionStorageKey,
+      resolvedSolutionPageCount,
       updates.is_published !== undefined ? updates.is_published : existing.is_published,
       updates.is_archived !== undefined ? updates.is_archived : existing.is_archived,
       id,
     ]
   );
 
-  // Best-effort cleanup of replaced master PDF so storage doesn't accumulate orphaned files
+  // Best-effort cleanup of replaced master PDFs so storage doesn't accumulate orphaned files
   if (oldPrivateKeyToDelete && oldPrivateKeyToDelete !== storageKey) {
     deletePrivateObject(oldPrivateKeyToDelete).catch((err) => {
       console.warn(`[Storage Cleanup] Failed to remove old PDF ${oldPrivateKeyToDelete}: ${err.message}`);
+    });
+  }
+  if (oldSolutionKeyToDelete && oldSolutionKeyToDelete !== solutionStorageKey) {
+    deletePrivateObject(oldSolutionKeyToDelete).catch((err) => {
+      console.warn(
+        `[Storage Cleanup] Failed to remove old solution PDF ${oldSolutionKeyToDelete}: ${err.message}`
+      );
     });
   }
 

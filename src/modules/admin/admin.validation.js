@@ -25,6 +25,11 @@ const createCourseSchema = z.object({
     thumbnail_url: z.string().url().optional(),
     preview_url: z.string().url().optional(),
     storage_key: z.string().trim().min(5).max(500).optional(),
+    solution_storage_key: z.string().trim().min(5).max(500).optional(),
+    solution_page_count: z.preprocess(
+      (val) => (val === '' || val === undefined || val === null ? undefined : Number(val)),
+      z.number().int().positive().max(10000).optional()
+    ),
   }),
 });
 
@@ -47,6 +52,11 @@ const updateCourseSchema = z.object({
     thumbnail_url: z.string().url().optional(),
     preview_url: z.string().url().optional(),
     storage_key: z.string().trim().min(5).max(500).optional(),
+    solution_storage_key: z.string().trim().min(5).max(500).optional(),
+    solution_page_count: z.preprocess(
+      (val) => (val === '' || val === undefined || val === null ? undefined : Number(val)),
+      z.number().int().positive().max(10000).optional()
+    ),
   }),
 });
 
@@ -60,7 +70,7 @@ const presignUploadSchema = z.object({
   body: z.object({
     fileName: z.string().trim().min(1).max(200),
     contentType: z.enum(['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp']),
-    slot: z.enum(['thumbnail', 'preview', 'pdf']),
+    slot: z.enum(['thumbnail', 'preview', 'pdf', 'solution_pdf']),
     fileSize: z.coerce.number().int().positive().max(100 * 1024 * 1024),
   }),
 });

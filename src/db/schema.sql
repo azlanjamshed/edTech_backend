@@ -28,25 +28,30 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_credits_paise INTEGER NOT NU
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id ON users (google_id) WHERE google_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_referral_code ON users (referral_code) WHERE referral_code IS NOT NULL;
 
--- 2. PDF Courses (Handwritten Notes & Roadmaps)
+-- 2. PDF Courses (Handwritten Notes & Roadmaps — supports optional bundled Solutions PDF)
 CREATE TABLE IF NOT EXISTS pdf_products (
-    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    title         VARCHAR(200) NOT NULL,
-    slug          VARCHAR(220) UNIQUE NOT NULL,
-    category      VARCHAR(30) NOT NULL CHECK (category IN ('HANDWRITTEN_NOTES', 'ROADMAP')),
-    short_desc    TEXT NOT NULL,
-    full_desc     TEXT NOT NULL,
-    price_paise   INTEGER NOT NULL CHECK (price_paise >= 0),
-    page_count    INTEGER CHECK (page_count IS NULL OR page_count > 0),
-    thumbnail_url TEXT NOT NULL,
-    preview_url   TEXT,              -- Public watermarked sample (2-3 pages)
-    storage_key   TEXT NOT NULL,     -- Private S3/R2 object key (or local private key) for full PDF
-    is_published  BOOLEAN NOT NULL DEFAULT TRUE,
-    is_archived   BOOLEAN NOT NULL DEFAULT FALSE,
-    created_by    UUID REFERENCES users(id) ON DELETE SET NULL,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    title                VARCHAR(200) NOT NULL,
+    slug                 VARCHAR(220) UNIQUE NOT NULL,
+    category             VARCHAR(30) NOT NULL CHECK (category IN ('HANDWRITTEN_NOTES', 'ROADMAP')),
+    short_desc           TEXT NOT NULL,
+    full_desc            TEXT NOT NULL,
+    price_paise          INTEGER NOT NULL CHECK (price_paise >= 0),
+    page_count           INTEGER CHECK (page_count IS NULL OR page_count > 0),
+    thumbnail_url        TEXT NOT NULL,
+    preview_url          TEXT,              -- Public watermarked sample (2-3 pages)
+    storage_key          TEXT NOT NULL,     -- Private S3/R2 object key (or local private key) for full PDF
+    solution_storage_key TEXT,              -- Optional bundled private Solutions / Answer Key PDF
+    solution_page_count  INTEGER CHECK (solution_page_count IS NULL OR solution_page_count > 0),
+    is_published         BOOLEAN NOT NULL DEFAULT TRUE,
+    is_archived          BOOLEAN NOT NULL DEFAULT FALSE,
+    created_by           UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE pdf_products ADD COLUMN IF NOT EXISTS solution_storage_key TEXT;
+ALTER TABLE pdf_products ADD COLUMN IF NOT EXISTS solution_page_count INTEGER;
 
 -- 3. Orders (Payment Gateway Audit Trail)
 CREATE TABLE IF NOT EXISTS orders (

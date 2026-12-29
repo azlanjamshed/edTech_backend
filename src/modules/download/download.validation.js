@@ -6,6 +6,11 @@ const pdfIdParamSchema = z.object({
   params: z.object({
     pdfId: z.string().regex(uuidRegex, 'Invalid PDF course ID'),
   }),
+  query: z
+    .object({
+      doc: z.enum(['questions', 'solutions']).optional(),
+    })
+    .optional(),
 });
 
 module.exports = { pdfIdParamSchema };
