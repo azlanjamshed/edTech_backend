@@ -29,6 +29,7 @@ const createRazorpayOrder = async ({ amountPaise, currency = 'INR', receipt, not
 
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || !payload.id) {
+    console.error('[Razorpay createOrder failed]', response.status, payload);
     const rzpError =
       payload?.error?.description || payload?.error?.reason || 'Failed to create Razorpay order.';
     throw new ApiError(502, `Razorpay error: ${rzpError}`);

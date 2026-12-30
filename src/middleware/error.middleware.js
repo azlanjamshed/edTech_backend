@@ -37,7 +37,7 @@ const errorHandler = (err, _req, res, _next) => {
 
   if (statusCode >= 500 && env.NODE_ENV !== 'test') {
     console.error('[ERROR]', err);
-    if (env.NODE_ENV === 'production') {
+    if (env.NODE_ENV === 'production' && !err.isOperational) {
       message = 'Something went wrong on the server.';
     }
   }
