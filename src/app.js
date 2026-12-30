@@ -18,6 +18,7 @@ const {
 } = require("./modules/download/download.route");
 const adminRoutes = require("./modules/admin/admin.route");
 const referralRoutes = require("./modules/referral/referral.route");
+const seoRoutes = require("./modules/seo/seo.route");
 
 const app = express();
 
@@ -64,6 +65,10 @@ if (env.STORAGE_MODE === "LOCAL") {
     express.static(LOCAL_PUBLIC_DIR, { maxAge: "1d", fallthrough: true }),
   );
 }
+
+// Public SEO endpoints (dynamic XML sitemap & robots.txt)
+app.use("/", seoRoutes);
+app.use("/api/v1/seo", seoRoutes);
 
 // Health check
 app.get("/api/v1/health", (_req, res) => {
