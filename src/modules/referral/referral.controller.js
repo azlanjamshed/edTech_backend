@@ -2,6 +2,7 @@ const { query } = require('../../config/db');
 const { env } = require('../../config/env');
 const {
   normalizeReferralCode,
+  findRegisteredReferrer,
   ensureUserReferralCode,
   linkReferralForNewUser,
 } = require('../../utils/referral');
@@ -24,16 +25,15 @@ const validateReferralCode = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'Referral code not found.');
   }
 
-  const result = await query(
-    'SELECT id, name, referral_code FROM users WHERE referral_code = $1',
-    [normalized]
-  );
-
-  if (result.rows.length === 0) {
-    throw new ApiError(404, 'Referral code is invalid or no longer active.');
+  const referrer = await findRegisteredReferrer(query, normalized);
+  if (!referrer) {
+    throw new ApiError(404, 'Referral code is not registered or no longer active.');
   }
 
-  const referrer = result.rows[0];
+  if (req.user && req.user.id === referrer.id) {
+    throw new ApiError(400, 'You cannot use your own referral code.');
+  }
+
   const firstName = referrer.name.split(/\s+/)[0] || 'A friend';
 
   return sendResponse(res, 200, {

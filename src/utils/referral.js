@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const STRICT_CODE_REGEX = /^[A-Z0-9]{3,24}$/;
 
 const randomChars = (length = 4) => {
   const bytes = crypto.randomBytes(length);
@@ -11,12 +12,44 @@ const randomChars = (length = 4) => {
   return out;
 };
 
-const normalizeReferralCode = (code = '') =>
-  String(code || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]/g, '')
-    .slice(0, 24);
+/**
+ * Strictly trims & uppercases a referral code.
+ * Returns null if the input contains invalid characters or does not match 3-24 alphanumeric chars.
+ */
+const normalizeReferralCode = (code = '') => {
+  const cleaned = String(code || '').trim().toUpperCase();
+  if (!cleaned || !STRICT_CODE_REGEX.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+};
+
+/**
+ * Looks up a DB-registered referrer strictly by exact referral_code in users.
+ * Returns { id, name, referral_code } or null if not found (or self-referral).
+ */
+const findRegisteredReferrer = async (queryFn, referralCode, excludeUserId = null) => {
+  const normalized = normalizeReferralCode(referralCode);
+  if (!normalized) return null;
+
+  const refRes = await queryFn(
+    `SELECT id, name, referral_code
+     FROM users
+     WHERE referral_code = $1
+       AND referral_code IS NOT NULL
+     LIMIT 1`,
+    [normalized]
+  );
+
+  if (refRes.rows.length === 0) return null;
+
+  const referrer = refRes.rows[0];
+  if (excludeUserId && referrer.id === excludeUserId) {
+    return null;
+  }
+
+  return referrer;
+};
 
 /**
  * Generates a unique human-friendly referral code like "AARAV7K2M".
@@ -53,20 +86,11 @@ const ensureUserReferralCode = async (queryFn, user) => {
 };
 
 /**
- * Links a newly registered user to a valid referrer (idempotent, blocks self-referrals).
+ * Links a user to a strictly DB-registered referrer (idempotent, blocks self-referrals).
  */
 const linkReferralForNewUser = async (queryFn, { newUserId, referralCode }) => {
-  const normalized = normalizeReferralCode(referralCode);
-  if (!normalized) return null;
-
-  const refRes = await queryFn(
-    'SELECT id, name, referral_code FROM users WHERE referral_code = $1',
-    [normalized]
-  );
-  if (refRes.rows.length === 0) return null;
-
-  const referrer = refRes.rows[0];
-  if (referrer.id === newUserId) return null;
+  const referrer = await findRegisteredReferrer(queryFn, referralCode, newUserId);
+  if (!referrer) return null;
 
   await queryFn(
     'UPDATE users SET referred_by = $1 WHERE id = $2 AND referred_by IS NULL',
@@ -85,6 +109,7 @@ const linkReferralForNewUser = async (queryFn, { newUserId, referralCode }) => {
 
 module.exports = {
   normalizeReferralCode,
+  findRegisteredReferrer,
   generateUniqueReferralCode,
   ensureUserReferralCode,
   linkReferralForNewUser,

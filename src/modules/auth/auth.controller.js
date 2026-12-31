@@ -6,6 +6,7 @@ const { env } = require("../../config/env");
 const { ApiError } = require("../../utils/apiError");
 const { sendResponse, asyncHandler } = require("../../utils/apiResponse");
 const {
+  findRegisteredReferrer,
   generateUniqueReferralCode,
   ensureUserReferralCode,
   linkReferralForNewUser,
@@ -53,6 +54,18 @@ const register = asyncHandler(async (req, res) => {
     throw new ApiError(409, "An account with this email already exists.");
   }
 
+  // Strictly reject unregistered/random referral codes when explicitly entered on signup
+  let verifiedReferrer = null;
+  if (referralCode && String(referralCode).trim().length > 0) {
+    verifiedReferrer = await findRegisteredReferrer(query, referralCode);
+    if (!verifiedReferrer) {
+      throw new ApiError(
+        400,
+        "Invalid referral code. Only registered user referral codes are accepted — leave blank if you don't have one.",
+      );
+    }
+  }
+
   const passwordHash = await bcrypt.hash(password, 12);
   const myReferralCode = await generateUniqueReferralCode(query, name);
 
@@ -64,10 +77,10 @@ const register = asyncHandler(async (req, res) => {
   );
 
   let userRow = result.rows[0];
-  if (referralCode) {
+  if (verifiedReferrer) {
     const referrer = await linkReferralForNewUser(query, {
       newUserId: userRow.id,
-      referralCode,
+      referralCode: verifiedReferrer.referral_code,
     });
     if (referrer) {
       userRow = { ...userRow, referred_by: referrer.id };

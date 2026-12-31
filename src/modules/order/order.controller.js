@@ -3,6 +3,7 @@ const { query, withTransaction } = require('../../config/db');
 const { env } = require('../../config/env');
 const {
   normalizeReferralCode,
+  findRegisteredReferrer,
   linkReferralForNewUser,
 } = require('../../utils/referral');
 const { ApiError } = require('../../utils/apiError');
@@ -39,19 +40,31 @@ const createRazorpayOrder = async ({ amountPaise, currency = 'INR', receipt, not
 };
 
 /**
- * Credits the referrer's wallet once when their invited friend completes their first paid order.
+ * Credits the DB-registered referrer's wallet once when their invited friend completes their first paid order.
  * Runs inside an active PostgreSQL transaction.
  */
-const grantReferrerRewardIfEligible = async (client, { buyerUserId, orderId }) => {
+const grantReferrerRewardIfEligible = async (client, { buyerUserId, orderId, referralCodeUsed = null }) => {
   if (!env.REFERRAL_REWARD_PAISE || env.REFERRAL_REWARD_PAISE <= 0) {
     return null;
   }
 
+  // If checkout supplied a DB-verified referral code, link it now upon successful payment
+  if (referralCodeUsed) {
+    await linkReferralForNewUser(client.query.bind(client), {
+      newUserId: buyerUserId,
+      referralCode: referralCodeUsed,
+    });
+  }
+
   const refRes = await client.query(
-    `SELECT id, referrer_id, status
-     FROM referrals
-     WHERE referred_user_id = $1 AND status = 'SIGNED_UP'
-     FOR UPDATE`,
+    `SELECT r.id, r.referrer_id, r.status
+     FROM referrals r
+     JOIN users u ON u.id = r.referrer_id
+     WHERE r.referred_user_id = $1
+       AND r.status = 'SIGNED_UP'
+       AND r.referrer_id <> $1
+       AND u.referral_code IS NOT NULL
+     FOR UPDATE OF r`,
     [buyerUserId]
   );
 
@@ -118,37 +131,52 @@ const createOrder = asyncHandler(async (req, res) => {
   let userRow = userRes.rows[0];
   const isFirstPaidPurchase = (paidOrdersRes.rows[0]?.c || 0) === 0;
   let appliedReferralCode = null;
+  let hasVerifiedReferrer = false;
 
-  // If user typed a referral code at checkout and hasn't been referred or purchased yet, link it
-  if (referralCode && !userRow.referred_by && isFirstPaidPurchase) {
-    const normalized = normalizeReferralCode(referralCode);
-    if (normalized) {
-      if (normalized === userRow.referral_code) {
-        throw new ApiError(400, 'You cannot use your own referral code.');
-      }
-      const referrer = await linkReferralForNewUser(query, {
-        newUserId: userId,
-        referralCode: normalized,
-      });
-      if (!referrer) {
-        throw new ApiError(404, 'Invalid referral code. Please check and try again.');
-      }
-      userRow = { ...userRow, referred_by: referrer.id };
-      appliedReferralCode = referrer.referral_code;
+  // Strictly validate any submitted referral code against registered users in DB
+  if (referralCode && String(referralCode).trim().length > 0) {
+    if (!isFirstPaidPurchase) {
+      throw new ApiError(400, 'Referral codes can only be used on your first purchase.');
     }
+    if (userRow.referred_by) {
+      throw new ApiError(409, 'A referral code has already been applied to your account.');
+    }
+
+    const normalized = normalizeReferralCode(referralCode);
+    if (!normalized) {
+      throw new ApiError(400, 'Invalid referral code format. Please enter a valid registered code.');
+    }
+    if (normalized === userRow.referral_code) {
+      throw new ApiError(400, 'You cannot use your own referral code.');
+    }
+
+    const referrer = await findRegisteredReferrer(query, normalized, userId);
+    if (!referrer) {
+      throw new ApiError(
+        404,
+        'Referral code not found. Only registered user referral codes are eligible.'
+      );
+    }
+
+    appliedReferralCode = referrer.referral_code;
+    hasVerifiedReferrer = true;
   } else if (userRow.referred_by && isFirstPaidPurchase) {
-    const refOwner = await query('SELECT referral_code FROM users WHERE id = $1', [
-      userRow.referred_by,
-    ]);
-    appliedReferralCode = refOwner.rows[0]?.referral_code || null;
+    const refOwner = await query(
+      'SELECT id, referral_code FROM users WHERE id = $1 AND referral_code IS NOT NULL',
+      [userRow.referred_by]
+    );
+    if (refOwner.rows.length > 0 && refOwner.rows[0].id !== userId) {
+      appliedReferralCode = refOwner.rows[0].referral_code;
+      hasVerifiedReferrer = true;
+    }
   }
 
   const originalAmountPaise = Number(pdf.price_paise);
 
-  // 1. First-purchase referral discount (keep Razorpay minimum 100 paise intact)
+  // 1. First-purchase referral discount (ONLY for a DB-verified referrer; keep Razorpay min 100 paise)
   let discountPaise = 0;
   if (
-    userRow.referred_by &&
+    hasVerifiedReferrer &&
     isFirstPaidPurchase &&
     env.REFERRAL_DISCOUNT_PERCENT > 0 &&
     originalAmountPaise > 100
@@ -225,6 +253,7 @@ const createOrder = asyncHandler(async (req, res) => {
         await grantReferrerRewardIfEligible(client, {
           buyerUserId: userId,
           orderId: createdOrder.id,
+          referralCodeUsed: appliedReferralCode,
         });
       }
 
@@ -397,10 +426,11 @@ const verifyPayment = asyncHandler(async (req, res) => {
       [userId, order.pdf_id, orderId]
     );
 
-    // Reward referrer if this is the buyer's first completed purchase
+    // Reward DB-registered referrer if this is the buyer's first completed purchase
     const referralReward = await grantReferrerRewardIfEligible(client, {
       buyerUserId: userId,
       orderId,
+      referralCodeUsed: order.referral_code_used || null,
     });
 
     return { order: updated.rows[0], enrolled: true, referralReward };
